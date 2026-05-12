@@ -1,0 +1,270 @@
+import asyncio
+import threading
+import logging
+import time
+import struct
+from dataclasses import dataclass
+from typing import Optional
+from collections import deque
+
+from bleak import BleakScanner, BleakClient
+from bleak.exc import BleakError
+
+logger = logging.getLogger(__name__)
+
+HR_SERVICE_UUID      = "0000180d-0000-1000-8000-00805f9b34fb"
+HR_MEASUREMENT_UUID  = "00002a37-0000-1000-8000-00805f9b34fb"
+CSC_SERVICE_UUID     = "00001816-0000-1000-8000-00805f9b34fb"
+CSC_MEASUREMENT_UUID = "00002a5b-0000-1000-8000-00805f9b34fb"
+
+CADENCE_NAME_HINTS = ["tmc10", "cadence", "speed", "csc", "bike", "cycling"]
+HR_NAME_HINTS      = ["hr", "heart", "polar", "garmin", "wahoo", "tickr"]
+
+CADENCE_HISTORY = 2
+CADENCE_TIMEOUT = 3.0
+
+
+@dataclass
+class BLEState:
+    heart_rate: int          = 0
+    cadence_rpm: float       = 0.0
+    hr_connected: bool       = False
+    cadence_connected: bool  = False
+    scanning_csc: bool       = False
+    scanning_hr: bool        = False
+    _last_crank_revs: int    = 0
+    _last_crank_time: int    = 0
+    _last_update: float      = 0.0
+    _rpm_history: object     = None
+
+
+class BLEHandler:
+    def __init__(self):
+        self.state = BLEState()
+        self.state._rpm_history = deque(maxlen=CADENCE_HISTORY)
+        self._loop        = None
+        self._thread      = None
+        self._stop_event  = threading.Event()
+        self._scan_lock   = None   # Prevents overlapping BLE scans
+        self._csc_task    = None
+        self._hr_task     = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        if self._loop:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+
+    def request_scan(self):
+        """Triggered by either connect button — scans and connects both sensors."""
+        if self._loop:
+            asyncio.run_coroutine_threadsafe(self._scan_and_connect(), self._loop)
+
+    def _run_loop(self):
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        self._scan_lock = asyncio.Lock()
+        self._loop.run_until_complete(self._main())
+        self._loop.close()
+
+    async def _main(self):
+        await self._scan_and_connect()
+        while not self._stop_event.is_set():
+            await asyncio.sleep(10)
+            # Only rescan for sensors that are not yet connected
+            # Never interrupt an already connected sensor
+            needs_csc = not self.state.cadence_connected and (
+                self._csc_task is None or self._csc_task.done()
+            )
+            needs_hr = not self.state.hr_connected and (
+                self._hr_task is None or self._hr_task.done()
+            )
+            if needs_csc or needs_hr:
+                await self._scan_and_connect()
+
+    async def _scan_and_connect(self):
+        """Scan once, then launch independent tasks for each sensor found."""
+        if self._scan_lock.locked():
+            logger.info("Scan already running — skipping.")
+            return
+
+        async with self._scan_lock:
+            # Only show scanning state for sensors not yet connected
+            if not self.state.cadence_connected:
+                self.state.scanning_csc = True
+            if not self.state.hr_connected:
+                self.state.scanning_hr = True
+            logger.info("Scanning for BLE sensors...")
+
+            try:
+                devices = await BleakScanner.discover(timeout=8.0)
+            except BleakError as e:
+                logger.error(f"Scan failed: {e}")
+                self.state.scanning_csc = False
+                self.state.scanning_hr = False
+                return
+            finally:
+                self.state.scanning_csc = False
+                self.state.scanning_hr = False
+
+            csc_device = None
+            hr_device  = None
+
+            for d in devices:
+                try:
+                    props = d.details.get("props", {}) if hasattr(d, "details") else {}
+                    uuids = [str(u).lower() for u in (props.get("UUIDs") or [])]
+                except Exception:
+                    uuids = []
+
+                name_lower = (d.name or "").lower()
+
+                if csc_device is None and not self.state.cadence_connected:
+                    if CSC_SERVICE_UUID in uuids or any(h in name_lower for h in CADENCE_NAME_HINTS):
+                        csc_device = d
+                        logger.info(f"Found cadence sensor: {d.name} [{d.address}]")
+
+                if hr_device is None and not self.state.hr_connected:
+                    if HR_SERVICE_UUID in uuids or any(h in name_lower for h in HR_NAME_HINTS):
+                        hr_device = d
+                        logger.info(f"Found HR sensor: {d.name} [{d.address}]")
+
+            # Launch independent tasks only for sensors not already connected
+            if csc_device and not self.state.cadence_connected:
+                if self._csc_task is None or self._csc_task.done():
+                    self._csc_task = asyncio.ensure_future(
+                        self._connect_csc(csc_device)
+                    )
+            elif self.state.cadence_connected:
+                logger.info("Cadence already connected — leaving it alone.")
+
+            if hr_device and not self.state.hr_connected:
+                if self._hr_task is None or self._hr_task.done():
+                    self._hr_task = asyncio.ensure_future(
+                        self._connect_hr(hr_device)
+                    )
+            elif self.state.hr_connected:
+                logger.info("HR already connected — leaving it alone.")
+
+            if not csc_device and not self.state.cadence_connected:
+                logger.info("No cadence sensor found — spin cranks and tap connect.")
+            if not hr_device and not self.state.hr_connected:
+                logger.info("No HR sensor found nearby — check sensor is on and active.")
+
+    async def _connect_csc(self, device):
+        logger.info(f"Connecting to cadence sensor {device.address}...")
+        try:
+            async with BleakClient(device, timeout=30.0) as client:
+                self.state.cadence_connected = True
+                logger.info("Cadence sensor connected.")
+
+                target_uuid = None
+                for service in client.services:
+                    for char in service.characteristics:
+                        if CSC_MEASUREMENT_UUID in str(char.uuid).lower():
+                            target_uuid = char.uuid
+                            break
+
+                if target_uuid is None:
+                    logger.error("CSC characteristic not found.")
+                    return
+
+                self.state._rpm_history.clear()
+                self.state._last_crank_revs = 0
+                self.state._last_crank_time = 0
+
+                await client.start_notify(target_uuid, self._csc_callback)
+                logger.info("Cadence data flowing.")
+
+                while not self._stop_event.is_set() and client.is_connected:
+                    if (self.state._last_update > 0 and
+                            time.monotonic() - self.state._last_update > CADENCE_TIMEOUT):
+                        self.state.cadence_rpm = 0.0
+                        self.state._rpm_history.clear()
+                        self.state._last_crank_revs = 0
+                        self.state._last_crank_time = 0
+                    await asyncio.sleep(0.5)
+
+                try:
+                    await client.stop_notify(target_uuid)
+                except Exception:
+                    pass
+
+        except BleakError as e:
+            logger.error(f"Cadence BLE error: {e}")
+        except Exception as e:
+            logger.error(f"Cadence error: {e}")
+        finally:
+            self.state.cadence_connected = False
+            self.state.cadence_rpm = 0.0
+            self.state._rpm_history.clear()
+            logger.info("Cadence sensor disconnected.")
+
+    async def _connect_hr(self, device):
+        logger.info(f"Connecting to HR sensor {device.address}...")
+        try:
+            async with BleakClient(device, timeout=30.0) as client:
+                self.state.hr_connected = True
+                logger.info("HR sensor connected.")
+                await client.start_notify(HR_MEASUREMENT_UUID, self._hr_callback)
+
+                while not self._stop_event.is_set() and client.is_connected:
+                    await asyncio.sleep(1)
+
+                try:
+                    await client.stop_notify(HR_MEASUREMENT_UUID)
+                except Exception:
+                    pass
+
+        except BleakError as e:
+            logger.error(f"HR BLE error: {e}")
+        except Exception as e:
+            logger.error(f"HR error: {e}")
+        finally:
+            self.state.hr_connected = False
+            self.state.heart_rate = 0
+            logger.info("HR sensor disconnected.")
+
+    def _hr_callback(self, sender, data: bytearray):
+        flags = data[0]
+        hr = struct.unpack_from("<H", data, 1)[0] if (flags & 0x01) else data[1]
+        self.state.heart_rate = hr
+
+    def _csc_callback(self, sender, data: bytearray):
+        flags = data[0]
+        if not (flags & 0x02):
+            return
+
+        offset = 1
+        if flags & 0x01:
+            offset += 6
+
+        crank_revs = struct.unpack_from("<H", data, offset)[0]
+        crank_time = struct.unpack_from("<H", data, offset + 2)[0]
+
+        prev_revs = self.state._last_crank_revs
+        prev_time = self.state._last_crank_time
+
+        if prev_time != 0:
+            rev_diff  = (crank_revs - prev_revs) & 0xFFFF
+            time_diff = (crank_time - prev_time) & 0xFFFF
+
+            if time_diff > 0 and rev_diff > 0:
+                raw_rpm = (rev_diff * 1024 * 60) / time_diff
+                if 5 <= raw_rpm <= 200:
+                    self.state._rpm_history.append(raw_rpm)
+                    self.state._last_update = time.monotonic()
+                    smoothed = sum(self.state._rpm_history) / len(self.state._rpm_history)
+                    self.state.cadence_rpm = round(smoothed, 1)
+
+            elif time_diff > 0 and rev_diff == 0:
+                if time.monotonic() - self.state._last_update > 1.5:
+                    self.state.cadence_rpm = max(0.0, self.state.cadence_rpm - 5)
+                    if self.state.cadence_rpm == 0.0:
+                        self.state._rpm_history.clear()
+
+        self.state._last_crank_revs = crank_revs
+        self.state._last_crank_time = crank_time
